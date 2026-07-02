@@ -56,7 +56,14 @@ def sharpe_matrix(M: np.ndarray, ann_factor: int | None = None) -> np.ndarray:
         raise ValueError(f"M must be two-dimensional, got shape {arr.shape}")
     if arr.shape[0] < 2:
         raise ValueError("need at least two observations per column")
-    srs = arr.mean(axis=0) / arr.std(axis=0, ddof=1)
+    std = arr.std(axis=0, ddof=1)
+    # Constant columns have no defined Sharpe ratio; return NaN rather than
+    # inf/-inf so callers can exclude them explicitly. Rounding leaves a
+    # constant column with std around 1e-18, so use the same 1e-12 cutoff as
+    # the CSCV fast path instead of comparing with zero.
+    std = np.where(std <= 1e-12, np.nan, std)
+    with np.errstate(invalid="ignore"):
+        srs = arr.mean(axis=0) / std
     if ann_factor is not None:
         srs = srs * np.sqrt(ann_factor)
     return srs

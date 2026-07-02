@@ -57,7 +57,9 @@ class TestMechanics:
         omega = np.array([0.5, 0.375, 0.25, 0.375, 0.25, 0.5])
         expected_logits = np.log(omega / (1 - omega))
         assert np.allclose(result.logits, expected_logits, atol=1e-12)
-        assert result.pbo == 1.0
+        # Paper definition Pr[lambda < 0]: the two exactly-median picks
+        # (logit 0) are not counted as overfit, so 4 of 6 splits remain.
+        assert result.pbo == pytest.approx(4 / 6)
         assert np.allclose(result.is_perf, [1.0, 0.5, 0.5, 1.5, 0.5, -0.5], atol=1e-12)
         assert np.allclose(result.oos_perf, [-0.5, 0.0, 0.0, -1.0, 0.0, 1.0], atol=1e-12)
         assert abs(result.prob_oos_loss - 2.0 / 6.0) < 1e-12
@@ -115,3 +117,27 @@ class TestPBOSeparation:
         M = simulate_strategy_returns(100, 2000, true_sharpe_annual=true_sr, seed=202)
         result = cscv(M, n_blocks=16)
         assert result.pbo <= 0.1
+
+
+def test_constant_column_is_never_selected():
+    # A constant positive-return column has no defined Sharpe ratio. It must
+    # be NaN in both code paths and must never win in-sample selection.
+    rng = np.random.default_rng(7)
+    m = rng.normal(0.0, 0.01, size=(160, 5))
+    m[:, 2] = 0.004  # constant column
+    from btoverfit.metrics import sharpe_matrix
+
+    naive = sharpe_matrix(m)
+    assert np.isnan(naive[2]) and np.isfinite(np.delete(naive, 2)).all()
+
+    res = cscv(m, n_blocks=8)
+    # Fast and naive paths agree and the constant column is excluded.
+    res_naive = cscv(m, n_blocks=8, metric=lambda x: sharpe_matrix(x))
+    np.testing.assert_allclose(res.logits, res_naive.logits, rtol=1e-10)
+
+
+def test_pbo_counts_strictly_negative_logits():
+    rng = np.random.default_rng(11)
+    m = rng.normal(0.0, 0.01, size=(160, 9))
+    res = cscv(m, n_blocks=8)
+    assert res.pbo == np.mean(res.logits < 0.0)

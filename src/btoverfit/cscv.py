@@ -31,7 +31,7 @@ class CSCVResult:
         logits: Logit of the out-of-sample relative rank of the in-sample
             best strategy, one per block combination
             (length ``C(n_blocks, n_blocks // 2)``).
-        pbo: Probability of Backtest Overfitting, ``mean(logits <= 0)``.
+        pbo: Probability of Backtest Overfitting, ``mean(logits < 0)`` per the paper.
         is_perf: In-sample metric of the in-sample best strategy per split.
         oos_perf: Out-of-sample metric of the same strategy per split.
         prob_oos_loss: ``mean(oos_perf < 0)``.
@@ -76,8 +76,12 @@ def _sharpe_from_block_sums(
     ss = ind @ block_sumsq  # (n_combos, N) sums of squares
     mean = s / rows_per_set
     var = (ss - rows_per_set * mean**2) / (rows_per_set - 1)
-    var = np.maximum(var, 1e-300)  # guard against exact-zero variance columns
-    srs = mean / np.sqrt(var)
+    # A constant column has no defined Sharpe ratio. Mark it NaN (the naive
+    # path does the same) instead of clamping the variance, which produced
+    # huge finite values that could win in-sample selection.
+    var = np.where(var <= 1e-24, np.nan, var)
+    with np.errstate(invalid="ignore"):
+        srs = mean / np.sqrt(var)
     if ann_factor is not None:
         srs = srs * np.sqrt(ann_factor)
     return srs
@@ -160,9 +164,13 @@ def cscv(
             r_is[i] = metric(np.concatenate([blocks[b] for b in combo], axis=0))
             r_oos[i] = metric(np.concatenate([blocks[b] for b in oos_blocks], axis=0))
 
-    best = np.argmax(r_is, axis=1)  # ties resolved to the lowest index
+    # NaN columns (undefined Sharpe) must never be selected in-sample and
+    # must rank worst out-of-sample; rankdata would otherwise rank NaN highest.
+    r_is_sel = np.where(np.isnan(r_is), -np.inf, r_is)
+    r_oos_rank = np.where(np.isnan(r_oos), -np.inf, r_oos)
+    best = np.argmax(r_is_sel, axis=1)  # ties resolved to the lowest index
     rows = np.arange(n_combos)
-    oos_ranks = rankdata(r_oos, method="average", axis=1)  # ascending, 1 = worst
+    oos_ranks = rankdata(r_oos_rank, method="average", axis=1)  # ascending, 1 = worst
     omega = oos_ranks[rows, best] / (n_strat + 1)
     logits = np.log(omega / (1.0 - omega))
 
@@ -171,7 +179,7 @@ def cscv(
     slope = float(np.polyfit(is_perf, oos_perf, 1)[0])
     return CSCVResult(
         logits=logits,
-        pbo=float(np.mean(logits <= 0.0)),
+        pbo=float(np.mean(logits < 0.0)),
         is_perf=is_perf,
         oos_perf=oos_perf,
         prob_oos_loss=float(np.mean(oos_perf < 0.0)),
